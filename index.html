@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>郵便ポストマップ</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css">
+<style>
+  :root {
+    --red: #d7262b;
+    --red-dark: #a81b1f;
+    --bg: #ffffff;
+    --fg: #222;
+    --muted: #666;
+    --shadow: 0 2px 10px rgba(0,0,0,.25);
+  }
+  html, body { margin: 0; height: 100%; font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif; color: var(--fg); background: #eee; }
+  #map { position: absolute; inset: 0; }
+  .leaflet-top { top: 100px; }
+
+  header {
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    z-index: 1000; background: var(--red); color: #fff; border-radius: 24px;
+    padding: 6px 16px; box-shadow: var(--shadow); font-weight: bold; font-size: 15px;
+    display: flex; align-items: center; gap: 8px; white-space: nowrap;
+  }
+  header .count { background: rgba(255,255,255,.2); border-radius: 12px; padding: 1px 8px; font-size: 12px; font-weight: normal; }
+
+  #status {
+    position: absolute; bottom: 28px; left: 50%; transform: translateX(-50%);
+    z-index: 1000; background: rgba(30,30,30,.85); color: #fff; border-radius: 18px;
+    padding: 7px 16px; font-size: 13px; box-shadow: var(--shadow); max-width: calc(100% - 32px);
+    text-align: center; pointer-events: none; transition: opacity .3s;
+  }
+  #status.hidden { opacity: 0; }
+
+  .ctrl-btn {
+    display: block; width: 40px; height: 40px; background: var(--bg); border: none; cursor: pointer;
+    font-size: 20px; line-height: 40px; text-align: center; padding: 0;
+  }
+  .ctrl-btn + .ctrl-btn { border-top: 1px solid #ccc; }
+  .ctrl-btn:hover { background: #f2f2f2; }
+
+  #search {
+    position: absolute; top: 56px; left: 50%; transform: translateX(-50%); z-index: 1000;
+    display: flex; width: min(420px, calc(100% - 32px)); box-shadow: var(--shadow); border-radius: 8px; overflow: hidden;
+  }
+  #search input { flex: 1; border: none; padding: 10px 12px; font-size: 15px; outline: none; min-width: 0; }
+  #search button { border: none; background: var(--red); color: #fff; padding: 0 14px; font-size: 14px; cursor: pointer; }
+  #search button:hover { background: var(--red-dark); }
+
+  .pin {
+    width: 22px; height: 30px; position: relative;
+  }
+  .pin svg { width: 22px; height: 30px; filter: drop-shadow(0 1px 1px rgba(0,0,0,.4)); }
+
+  .popup h3 { margin: 0 0 6px; font-size: 15px; color: var(--red); }
+  .popup table { border-collapse: collapse; font-size: 13px; }
+  .popup th { text-align: left; color: var(--muted); font-weight: normal; padding: 2px 10px 2px 0; vertical-align: top; white-space: nowrap; }
+  .popup td { padding: 2px 0; }
+  .popup .links { margin-top: 8px; display: flex; gap: 10px; font-size: 13px; }
+
+  .marker-cluster-small, .marker-cluster-medium, .marker-cluster-large { background-color: rgba(215,38,43,.25); }
+  .marker-cluster-small div, .marker-cluster-medium div, .marker-cluster-large div { background-color: rgba(215,38,43,.85); color: #fff; font-weight: bold; }
+
+  .legend { background: var(--bg); padding: 6px 10px; border-radius: 6px; box-shadow: var(--shadow); font-size: 12px; line-height: 1.7; }
+  .legend label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+
+  @media (max-width: 600px) {
+    header { font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<header>〒 郵便ポストマップ <span class="count" id="count">0件</span></header>
+<form id="search" autocomplete="off">
+  <input id="q" type="search" placeholder="住所・駅名・郵便番号で検索（例：渋谷駅）">
+  <button type="submit">検索</button>
+</form>
+<div id="status">地図を拡大するとポストが表示されます</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
+<script>
+(() => {
+  // ===== 設定 =====
+  const MIN_ZOOM = 13;          // この縮尺以上で読み込み
+  const CELL = 0.05;            // キャッシュ用グリッド（度）
+  const OVERPASS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter'
+  ];
+  let retryCount = 0;
+  let goodServer = 0;           // 最後に成功したサーバーから試す
+
+  // ===== 地図 =====
+  const gsiPale = L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', {
+    maxZoom: 18, attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">国土地理院</a>'
+  });
+  const gsiStd = L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png', {
+    maxZoom: 18, attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">国土地理院</a>'
+  });
+  const gsiPhoto = L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg', {
+    maxZoom: 18, attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">国土地理院</a>'
+  });
+  const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+  });
+
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('postmap-view')); } catch (e) {}
+  const map = L.map('map', {
+    center: saved ? [saved.lat, saved.lng] : [35.681, 139.767],
+    zoom: saved ? saved.z : 15,
+    layers: [gsiPale],
+    zoomControl: true
+  });
+  map.attributionControl.addAttribution('ポスト位置データ &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>');
+
+  // ===== マーカー =====
+  const pinSvg = (color) => `<svg viewBox="0 0 22 30"><path d="M11 0C5 0 0 4.7 0 10.6 0 18.5 11 30 11 30s11-11.5 11-19.4C22 4.7 17 0 11 0z" fill="${color}"/><rect x="5" y="6" width="12" height="9" rx="1.5" fill="#fff"/><rect x="7" y="9" width="8" height="1.6" fill="${color}"/></svg>`;
+  const iconBox = L.divIcon({ className: 'pin', html: pinSvg('#d7262b'), iconSize: [22, 30], iconAnchor: [11, 30], popupAnchor: [0, -26] });
+  const iconOffice = L.divIcon({ className: 'pin', html: pinSvg('#1f6fd1'), iconSize: [22, 30], iconAnchor: [11, 30], popupAnchor: [0, -26] });
+
+  const boxLayer = L.markerClusterGroup({ disableClusteringAtZoom: 16, maxClusterRadius: 50, chunkedLoading: true });
+  const officeLayer = L.layerGroup();
+  map.addLayer(boxLayer);
+
+  L.control.layers(
+    { '淡色地図': gsiPale, '標準地図': gsiStd, '航空写真': gsiPhoto, 'OpenStreetMap': osm },
+    { '<span class="dot" style="background:#d7262b"></span> 郵便ポスト': boxLayer, '<span class="dot" style="background:#1f6fd1"></span> 郵便局': officeLayer },
+    { position: 'topright', collapsed: true }
+  ).addTo(map);
+  L.control.scale({ imperial: false }).addTo(map);
+
+  // 現在地・最寄りボタン
+  const Btns = L.Control.extend({
+    options: { position: 'topleft' },
+    onAdd() {
+      const div = L.DomUtil.create('div', 'leaflet-bar');
+      div.innerHTML = '<button class="ctrl-btn" id="btnLocate" title="現在地">◎</button><button class="ctrl-btn" id="btnNearest" title="最寄りのポスト">〒</button>';
+      L.DomEvent.disableClickPropagation(div);
+      return div;
+    }
+  });
+  map.addControl(new Btns());
+
+  // ===== 状態 =====
+  const loadedCells = new Set();
+  const features = new Map();   // id -> {lat, lon, tags, kind, marker}
+  let loading = false, pending = false, timer = null;
+  let myPos = null, myMarker = null;
+
+  const $status = document.getElementById('status');
+  const $count = document.getElementById('count');
+  let statusTimer = null;
+  function status(msg, keep) {
+    $status.textContent = msg;
+    $status.classList.remove('hidden');
+    clearTimeout(statusTimer);
+    if (!keep) statusTimer = setTimeout(() => $status.classList.add('hidden'), 3000);
+  }
+  function updateCount() {
+    let n = 0; const b = map.getBounds();
+    for (const f of features.values()) if (f.kind === 'box' && b.contains([f.lat, f.lon])) n++;
+    $count.textContent = n.toLocaleString() + '件';
+  }
+
+  // ===== 表示用テキスト =====
+  const DAY = { Mo: '月', Tu: '火', We: '水', Th: '木', Fr: '金', Sa: '土', Su: '日', PH: '祝' };
+  function jaTimes(s) {
+    if (!s) return '';
+    return s.replace(/\b(Mo|Tu|We|Th|Fr|Sa|Su|PH)\b/g, m => DAY[m])
+            .replace(/;\s*/g, '<br>').replace(/off/g, '休み');
+  }
+  const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  function popupHtml(f) {
+    const t = f.tags;
+    const rows = [];
+    const add = (k, v) => { if (v) rows.push(`<tr><th>${k}</th><td>${v}</td></tr>`); };
+    if (f.kind === 'box') {
+      add('名称', esc(t.name || t['name:ja'] || ''));
+      add('ポスト番号', esc(t.ref || ''));
+      add('取集時刻', jaTimes(esc(t.collection_times || '')));
+      add('種類', esc(t['post_box:type'] || ''));
+      add('設置場所', esc(t.description || t.note || ''));
+      add('管理者', esc(t.operator || ''));
+    } else {
+      add('名称', esc(t.name || '郵便局'));
+      add('営業時間', jaTimes(esc(t.opening_hours || '')));
+      add('住所', esc([t['addr:province'], t['addr:city'], t['addr:quarter'], t['addr:neighbourhood'], t['addr:block_number'], t['addr:housenumber']].filter(Boolean).join(' ')));
+      add('電話', esc(t.phone || ''));
+    }
+    let dist = '';
+    if (myPos) {
+      const d = map.distance(myPos, [f.lat, f.lon]);
+      dist = `<tr><th>現在地から</th><td>約${d < 1000 ? Math.round(d) + 'm' : (d / 1000).toFixed(1) + 'km'}</td></tr>`;
+    }
+    const title = f.kind === 'box' ? '〒 郵便ポスト' : '〒 郵便局';
+    const gm = `https://www.google.com/maps/dir/?api=1&destination=${f.lat},${f.lon}&travelmode=walking`;
+    const osmLink = `https://www.openstreetmap.org/node/${f.id}`;
+    return `<div class="popup"><h3>${title}</h3><table>${rows.join('')}${dist}</table>
+      ${rows.length === 0 ? '<div style="font-size:12px;color:#666">詳細情報は登録されていません</div>' : ''}
+      <div class="links"><a href="${gm}" target="_blank">Googleマップで経路</a><a href="${osmLink}" target="_blank">OSMで見る</a></div></div>`;
+  }
+
+  // ===== データ取得 =====
+  function cellsInView() {
+    const b = map.getBounds().pad(0.2);
+    const cells = [];
+    for (let y = Math.floor(b.getSouth() / CELL); y <= Math.floor(b.getNorth() / CELL); y++)
+      for (let x = Math.floor(b.getWest() / CELL); x <= Math.floor(b.getEast() / CELL); x++)
+        cells.push(x + ',' + y);
+    return cells;
+  }
+
+  let currentCtrl = null;
+  async function overpass(query, outer) {
+    let lastErr;
+    for (let i = 0; i < OVERPASS.length; i++) {
+      const idx = (goodServer + i) % OVERPASS.length;
+      if (outer.signal.aborted) throw new DOMException('aborted', 'AbortError');
+      const ctrl = new AbortController();
+      const onOuter = () => ctrl.abort();
+      outer.signal.addEventListener('abort', onOuter);
+      const to = setTimeout(() => ctrl.abort(), 45000);
+      try {
+        const res = await fetch(OVERPASS[idx], { method: 'POST', body: 'data=' + encodeURIComponent(query), signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const json = await res.json();
+        goodServer = idx;
+        return json;
+      } catch (e) {
+        lastErr = e;
+        if (outer.signal.aborted) throw e;
+        status(`サーバー${i + 2}で再試行中…`, true);
+      } finally {
+        clearTimeout(to);
+        outer.signal.removeEventListener('abort', onOuter);
+      }
+    }
+    throw lastErr;
+  }
+
+  async function load() {
+    if (map.getZoom() < MIN_ZOOM) {
+      status('ズームイン（拡大）するとポストが表示されます', true);
+      updateCount();
+      return;
+    }
+    if (loading) { pending = true; if (currentCtrl) currentCtrl.abort(); return; }
+    const need = cellsInView().filter(c => !loadedCells.has(c));
+    if (need.length === 0) { $status.classList.add('hidden'); updateCount(); return; }
+
+    let s = Infinity, w = Infinity, n = -Infinity, e = -Infinity;
+    for (const c of need) {
+      const [x, y] = c.split(',').map(Number);
+      s = Math.min(s, y * CELL); n = Math.max(n, (y + 1) * CELL);
+      w = Math.min(w, x * CELL); e = Math.max(e, (x + 1) * CELL);
+    }
+    const bbox = [s, w, n, e].map(v => v.toFixed(5)).join(',');
+    const q = `[out:json][timeout:25];(node["amenity"="post_box"](${bbox});nwr["amenity"="post_office"](${bbox}););out center tags;`;
+
+    loading = true;
+    status('ポストを読み込み中…', true);
+    try {
+      currentCtrl = new AbortController();
+      const data = await overpass(q, currentCtrl);
+      let added = 0;
+      for (const el of data.elements) {
+        const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
+        if (lat == null) continue;
+        const key = el.type + el.id;
+        if (features.has(key)) continue;
+        const kind = el.tags?.amenity === 'post_office' ? 'office' : 'box';
+        const f = { id: el.id, lat, lon, tags: el.tags || {}, kind };
+        f.marker = L.marker([lat, lon], { icon: kind === 'box' ? iconBox : iconOffice, title: kind === 'box' ? '郵便ポスト' : (f.tags.name || '郵便局') })
+          .bindPopup(() => popupHtml(f));
+        (kind === 'box' ? boxLayer : officeLayer).addLayer(f.marker);
+        features.set(key, f);
+        if (kind === 'box') added++;
+      }
+      need.forEach(c => loadedCells.add(c));
+      retryCount = 0;
+      updateCount();
+      status(added ? `ポスト ${added.toLocaleString()} 件を読み込みました` : 'この範囲に新しいポストは見つかりませんでした');
+    } catch (err) {
+      if (err.name === 'AbortError' && pending) return; // 移動により中断 → finallyで再読込
+      console.error(err);
+      if (retryCount < 3) {
+        retryCount++;
+        status(`サーバーが混雑しています。15秒後に再試行します（${retryCount}/3）`, true);
+        clearTimeout(timer);
+        timer = setTimeout(load, 15000);
+      } else {
+        status('データ取得に失敗しました。少し待ってから地図を動かしてください', false);
+      }
+    } finally {
+      loading = false;
+      if (pending) { pending = false; load(); }
+    }
+  }
+
+  function scheduleLoad() {
+    clearTimeout(timer);
+    retryCount = 0;
+    timer = setTimeout(load, 500);
+    try { const c = map.getCenter(); localStorage.setItem('postmap-view', JSON.stringify({ lat: c.lat, lng: c.lng, z: map.getZoom() })); } catch (e) {}
+  }
+  map.on('moveend', scheduleLoad);
+  map.on('moveend', updateCount);
+
+  // ===== 現在地 =====
+  function locate(then) {
+    if (!navigator.geolocation) { status('この端末では現在地を取得できません'); return; }
+    status('現在地を取得中…', true);
+    navigator.geolocation.getCurrentPosition(p => {
+      myPos = L.latLng(p.coords.latitude, p.coords.longitude);
+      if (myMarker) myMarker.remove();
+      myMarker = L.circleMarker(myPos, { radius: 8, color: '#fff', weight: 3, fillColor: '#1a73e8', fillOpacity: 1 }).addTo(map).bindTooltip('現在地');
+      status('現在地を表示しました');
+      if (then) then(); else map.setView(myPos, Math.max(map.getZoom(), 16));
+    }, () => status('現在地を取得できませんでした（位置情報の許可を確認してください）'), { enableHighAccuracy: true, timeout: 10000 });
+  }
+
+  function nearest() {
+    const go = () => {
+      map.setView(myPos, 16);
+      const tryFind = (retry) => {
+        let best = null, bd = Infinity;
+        for (const f of features.values()) {
+          if (f.kind !== 'box') continue;
+          const d = myPos.distanceTo([f.lat, f.lon]);
+          if (d < bd) { bd = d; best = f; }
+        }
+        if (best && bd < 3000) {
+          boxLayer.zoomToShowLayer(best.marker, () => best.marker.openPopup());
+          status(`最寄りのポストまで約${Math.round(bd)}m`);
+        } else if (retry > 0) {
+          setTimeout(() => tryFind(retry - 1), 1500);
+        } else {
+          status('近くにポストのデータが見つかりませんでした');
+        }
+      };
+      setTimeout(() => tryFind(6), 1200);
+    };
+    myPos ? go() : locate(go);
+  }
+
+  document.getElementById('btnLocate').onclick = () => locate();
+  document.getElementById('btnNearest').onclick = nearest;
+
+  // ===== 地名・郵便番号検索 =====
+  // 住所・地名：国土地理院 住所検索API
+  async function searchAddress(q) {
+    const res = await fetch('https://msearch.gsi.go.jp/address-search/AddressSearch?q=' + encodeURIComponent(q));
+    const list = await res.json();
+    if (!list.length) return null;
+    const [lon, lat] = list[0].geometry.coordinates;
+    return { lat, lon, label: list[0].properties.title };
+  }
+
+  // 郵便番号：HeartRails Geo API（座標つき）→ だめなら zipcloud で住所に変えて国土地理院で検索
+  async function searchPostal(zip) {
+    const zipLabel = '〒' + zip.slice(0, 3) + '-' + zip.slice(3);
+    try {
+      const res = await fetch('https://geoapi.heartrails.com/api/json?method=searchByPostal&postal=' + zip);
+      const loc = (await res.json()).response?.location?.[0];
+      if (loc) return { lat: +loc.y, lon: +loc.x, label: `${zipLabel} ${loc.prefecture}${loc.city}${loc.town}` };
+    } catch (e) {}
+    const res = await fetch('https://zipcloud.ibsnet.co.jp/api/search?zipcode=' + zip);
+    const r = (await res.json()).results?.[0];
+    if (!r) return null;
+    const addr = r.address1 + r.address2 + r.address3;
+    const hit = await searchAddress(addr);
+    return hit ? { ...hit, label: `${zipLabel} ${addr}` } : null;
+  }
+
+  // 駅名：HeartRails Express API（「〇〇駅」と入力されたとき）
+  async function searchStation(name) {
+    try {
+      const res = await fetch('https://express.heartrails.com/api/json?method=getStations&name=' + encodeURIComponent(name));
+      const st = (await res.json()).response?.station?.[0];
+      if (st) return { lat: +st.y, lon: +st.x, label: `${st.name}駅（${st.prefecture}）` };
+    } catch (e) {}
+    return null;
+  }
+
+  document.getElementById('search').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    // 全角数字・全角ハイフンを半角に
+    const q = document.getElementById('q').value.trim()
+      .replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+      .replace(/[－ー‐―−]/g, '-');
+    if (!q) return;
+    document.getElementById('q').blur();   // スマホのキーボードを閉じる
+    status('検索中…', true);
+    try {
+      const zip = q.replace(/^〒\s*/, '').replace(/[-\s]/g, '');
+      let hit;
+      if (/^\d{7}$/.test(zip)) hit = await searchPostal(zip);
+      else if (/.駅$/.test(q)) hit = (await searchStation(q.slice(0, -1))) || (await searchAddress(q));
+      else hit = await searchAddress(q);
+      if (!hit) { status('見つかりませんでした'); return; }
+      map.setView([hit.lat, hit.lon], 16);
+      status(hit.label);
+    } catch (e) {
+      status('検索に失敗しました。通信状態を確認してください');
+    }
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>
