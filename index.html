@@ -64,6 +64,8 @@
 
   .marker-cluster-small, .marker-cluster-medium, .marker-cluster-large { background-color: rgba(215,38,43,.25); }
   .marker-cluster-small div, .marker-cluster-medium div, .marker-cluster-large div { background-color: rgba(215,38,43,.85); color: #fff; font-weight: bold; }
+  .office-cluster { background-color: rgba(31,111,209,.25); }
+  .office-cluster div { background-color: rgba(31,111,209,.85); color: #fff; font-weight: bold; }
 
   .legend { background: var(--bg); padding: 6px 10px; border-radius: 6px; box-shadow: var(--shadow); font-size: 12px; line-height: 1.7; }
   .legend label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
@@ -78,7 +80,7 @@
 <div id="map"></div>
 <header>〒 郵便ポストマップ <span class="count" id="count">0件</span></header>
 <form id="search" autocomplete="off">
-  <input id="q" type="search" placeholder="住所・駅名・郵便番号で検索（例：渋谷駅）">
+  <input id="q" type="search" placeholder="住所・駅名・郵便番号">
   <button type="submit">検索</button>
 </form>
 <div id="status">地図を拡大するとポストが表示されます</div>
@@ -128,7 +130,8 @@
   const iconOffice = L.divIcon({ className: 'pin', html: pinSvg('#1f6fd1'), iconSize: [22, 30], iconAnchor: [11, 30], popupAnchor: [0, -26] });
 
   const boxLayer = L.markerClusterGroup({ disableClusteringAtZoom: 16, maxClusterRadius: 50, chunkedLoading: true });
-  const officeLayer = L.layerGroup();
+  const officeLayer = L.markerClusterGroup({ disableClusteringAtZoom: 16, maxClusterRadius: 50, chunkedLoading: true,
+    iconCreateFunction: (c) => L.divIcon({ html: `<div><span>${c.getChildCount()}</span></div>`, className: 'marker-cluster office-cluster', iconSize: [40, 40] }) });
   map.addLayer(boxLayer);
 
   L.control.layers(
@@ -204,7 +207,7 @@
     }
     const title = f.kind === 'box' ? '〒 郵便ポスト' : '〒 郵便局';
     const gm = `https://www.google.com/maps/dir/?api=1&destination=${f.lat},${f.lon}&travelmode=walking`;
-    const osmLink = `https://www.openstreetmap.org/node/${f.id}`;
+    const osmLink = `https://www.openstreetmap.org/${f.osm}`;
     return `<div class="popup"><h3>${title}</h3><table>${rows.join('')}${dist}</table>
       ${rows.length === 0 ? '<div style="font-size:12px;color:#666">詳細情報は登録されていません</div>' : ''}
       <div class="links"><a href="${gm}" target="_blank">Googleマップで経路</a><a href="${osmLink}" target="_blank">OSMで見る</a></div></div>`;
@@ -249,7 +252,42 @@
     throw lastErr;
   }
 
+  // ===== 全国データ（posts.json）を一括読み込み =====
+  // GitHub Pages などで公開しているときは同じ場所の posts.json を使う。
+  // 読めないとき（ファイルを直接開いた場合など）は、従来どおり表示範囲ごとにサーバーへ問い合わせる。
+  let staticMode = false;
+  const OSM_TYPE = { n: 'node', w: 'way', r: 'relation' };
+
+  function makeFeature(kind, lat, lon, osm, tags) {
+    const f = { kind, lat, lon, osm, tags };
+    f.marker = L.marker([lat, lon], { icon: kind === 'box' ? iconBox : iconOffice, title: kind === 'box' ? '郵便ポスト' : (tags.name || '郵便局') })
+      .bindPopup(() => popupHtml(f));
+    features.set(osm, f);
+    return f;
+  }
+
+  async function loadStatic() {
+    try {
+      status('全国のポストを読み込み中…', true);
+      const res = await fetch('posts.json', { cache: 'no-cache' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      const toMarkers = (rows, kind) => rows.map(([lat, lon, id, tags]) =>
+        makeFeature(kind, lat, lon, OSM_TYPE[id[0]] + '/' + id.slice(1), tags).marker);
+      boxLayer.addLayers(toMarkers(data.box, 'box'));
+      officeLayer.addLayers(toMarkers(data.office, 'office'));
+      staticMode = true;
+      updateCount();
+      status(`全国のポスト ${data.box.length.toLocaleString()} 件を表示中（データ更新日 ${data.updated}）`);
+      return true;
+    } catch (e) {
+      console.warn('posts.json を読み込めないため、サーバーから随時取得します', e);
+      return false;
+    }
+  }
+
   async function load() {
+    if (staticMode) { updateCount(); return; }
     if (map.getZoom() < MIN_ZOOM) {
       status('ズームイン（拡大）するとポストが表示されます', true);
       updateCount();
@@ -277,14 +315,11 @@
       for (const el of data.elements) {
         const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
         if (lat == null) continue;
-        const key = el.type + el.id;
+        const key = el.type + '/' + el.id;
         if (features.has(key)) continue;
         const kind = el.tags?.amenity === 'post_office' ? 'office' : 'box';
-        const f = { id: el.id, lat, lon, tags: el.tags || {}, kind };
-        f.marker = L.marker([lat, lon], { icon: kind === 'box' ? iconBox : iconOffice, title: kind === 'box' ? '郵便ポスト' : (f.tags.name || '郵便局') })
-          .bindPopup(() => popupHtml(f));
+        const f = makeFeature(kind, lat, lon, key, el.tags || {});
         (kind === 'box' ? boxLayer : officeLayer).addLayer(f.marker);
-        features.set(key, f);
         if (kind === 'box') added++;
       }
       need.forEach(c => loadedCells.add(c));
@@ -340,9 +375,9 @@
           const d = myPos.distanceTo([f.lat, f.lon]);
           if (d < bd) { bd = d; best = f; }
         }
-        if (best && bd < 3000) {
+        if (best && (staticMode || bd < 3000)) {
           boxLayer.zoomToShowLayer(best.marker, () => best.marker.openPopup());
-          status(`最寄りのポストまで約${Math.round(bd)}m`);
+          status(`最寄りのポストまで約${bd < 1000 ? Math.round(bd) + 'm' : (bd / 1000).toFixed(1) + 'km'}`);
         } else if (retry > 0) {
           setTimeout(() => tryFind(retry - 1), 1500);
         } else {
@@ -416,7 +451,7 @@
     }
   });
 
-  load();
+  loadStatic().then(ok => { if (!ok) load(); });
 })();
 </script>
 </body>
